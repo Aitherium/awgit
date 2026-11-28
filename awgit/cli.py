@@ -469,19 +469,22 @@ def _resolve_lease_args(registry, who, raw):
     active lease ids nor one of its leased targets comes back in `unresolved`,
     so the caller can fail rather than report a count of zero.
     """
+    import posixpath
+
     mine = [lz for lz in registry.active_leases() if lz.actor == who]
     by_id = {lz.lease_id: lz.lease_id for lz in mine}
     by_target = {}
     for lz in mine:
         # Last writer wins is fine: releasing any lease on that path is the
         # intent, and a duplicate target for one actor is already a bug.
-        by_target[str(lz.target).replace("\\", "/").strip("/")] = lz.lease_id
+        t_key = posixpath.normpath(str(lz.target).replace("\\", "/").strip("/"))
+        by_target[t_key] = lz.lease_id
     ids, unresolved = [], []
     for arg in raw or []:
         if arg in by_id:
             ids.append(arg)
             continue
-        key = str(arg).replace("\\", "/").strip("/")
+        key = posixpath.normpath(str(arg).replace("\\", "/").strip("/"))
         if key in by_target:
             ids.append(by_target[key])
             continue

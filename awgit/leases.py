@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -154,6 +155,40 @@ class LeaseConflictError(Exception):
         )
 
 
+def _normalize_target(target: str, *, kind: Optional[str] = None) -> str:
+    """Normalize a lease target for conflict checks and durable storage.
+
+    For path leases: normalizes slashes/backslashes, collapses ``./``, ``//``,
+    and internal ``a/../b`` segments via ``posixpath.normpath``, and rejects
+    null bytes, empty targets, absolute paths, and escaping ``..`` segments.
+    For node leases (``kind == "node"`` or ``target.startswith("node_")``):
+    rejects null bytes and empty strings and returns the stripped node id.
+    """
+    raw = str(target or "")
+    if "\x00" in raw:
+        raise ValueError(f"invalid lease target (null byte): {target!r}")
+    s = raw.strip()
+    if not s:
+        raise ValueError("lease target cannot be empty")
+    eff_kind = kind or ("node" if s.startswith("node_") else "path")
+    if eff_kind == "node":
+        return s
+    p = s.replace("\\", "/")
+    if p.startswith("/") or (len(p) >= 2 and p[1] == ":" and p[0].isalpha()):
+        raise ValueError(f"lease path must be relative, not absolute: {target!r}")
+    norm = posixpath.normpath(p)
+    if norm in ("", ".") or norm == ".." or norm.startswith("../"):
+        raise ValueError(f"lease path escapes repository root: {target!r}")
+    return norm
+
+
+def _safe_norm_target(target: str, *, kind: Optional[str] = None) -> str:
+    try:
+        return _normalize_target(target, kind=kind)
+    except ValueError:
+        return target
+
+
 class LeaseRegistry:
     """Heartbeat-renewed TTL lease registry (durable, cross-process)."""
 
@@ -202,6 +237,14 @@ class LeaseRegistry:
         NO target is granted. Re-acquiring targets the SAME actor already holds
         extends them (idempotent). Expired leases are swept first.
         """
+        norm_targets: List[str] = []
+        seen_targets: set[str] = set()
+        for t in targets:
+            nt = _normalize_target(t, kind=kind)
+            if nt not in seen_targets:
+                seen_targets.add(nt)
+                norm_targets.append(nt)
+
         with FileLock(self._data_root / "leases.lock"):
             self._reload()
             self._mark_expired()
@@ -210,13 +253,14 @@ class LeaseRegistry:
             active_by_target: Dict[str, List[Lease]] = {}
             for lz in self._leases.values():
                 if lz.status == "active":
-                    active_by_target.setdefault(lz.target, []).append(lz)
-            for t in targets:
+                    key = _safe_norm_target(lz.target, kind=lz.kind)
+                    active_by_target.setdefault(key, []).append(lz)
+            for t in norm_targets:
                 for lz in active_by_target.get(t, []):
                     if lz.actor != actor:
                         raise LeaseConflictError(lz)
             granted: List[Lease] = []
-            for t in targets:
+            for t in norm_targets:
                 existing = [
                     lz for lz in active_by_target.get(t, []) if lz.actor == actor
                 ]
@@ -392,8 +436,8 @@ def coverage_gap(
     registry = LeaseRegistry(data_root=data_root)
     registry.sweep_expired()
     covered = {
-        lz.target
+        _safe_norm_target(lz.target, kind=lz.kind)
         for lz in registry.active_leases()
         if lz.actor == actor and lz.kind == "path"
     }
-    return [f for f in changed_files if is_guarded(f) and f not in covered]
+    return [f for f in changed_files if is_guarded(f) and _safe_norm_target(f, kind="path") not in covered]
