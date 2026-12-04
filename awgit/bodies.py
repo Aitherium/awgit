@@ -20,11 +20,13 @@ failing D:) are skipped, never fatal — the same rule as ``vcs_replay_history``
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from awgit.data_root import vcs_data_root
 from awgit.oplog import FileLock
@@ -164,46 +166,306 @@ def scan_tree(
     (failing drive), never fatal.
     """
     index: Dict[str, List[str]] = {}
-    for path in root.rglob("*"):
-        if not path.is_file():
+    for path_s, size, _mtime, _ino in _walk_files([str(root)], None)[0]:
+        if include and Path(path_s).suffix not in include:
             continue
-        if ".git" in path.parts:
-            continue  # never hash/link git internals (worktrees, submodules)
-        if include and path.suffix not in include:
-            continue
-        try:
-            data = path.read_bytes()
-        except OSError:
-            continue
-        index.setdefault(blob_sha(data), []).append(str(path))
+        sha = _file_sha(Path(path_s), size)
+        if sha is not None:
+            index.setdefault(sha, []).append(path_s)
     return index
 
 
-def dedupe_report(paths: List[Path]) -> Dict[str, int]:
+_CHUNK = 1 << 20
+#: Bytes read for the cheap first-pass fingerprint of a same-size candidate.
+_PREFIX_BYTES = 64 * 1024
+_STATE_VERSION = 1
+
+
+#: Seconds between state checkpoints during the hashing phase, so an external
+#: kill (executor timeout) loses at most this much hashing work.
+_CHECKPOINT_S = 15.0
+
+
+def _hash_file(
+    path: Path, size: int, deadline: Optional[float] = None
+) -> Tuple[Optional[str], int, bool]:
+    """Streamed git-blob sha: ``(sha | None, bytes_read, timed_out)``.
+
+    Never loads the whole file. ``deadline`` (a ``time.monotonic()`` value) is
+    checked between 1 MiB chunks, so one huge file cannot outlive the budget:
+    the read is abandoned and ``timed_out`` is True. ``size`` is the stat size;
+    the header must match ``blob_sha`` exactly, so a file that changed length
+    mid-read yields None (skip, never fatal).
+    """
+    h = hashlib.sha1(b"blob " + str(size).encode() + b"\0")
+    read = 0
+    try:
+        with open(path, "rb") as f:
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None, read, True
+                chunk = f.read(_CHUNK)
+                if not chunk:
+                    break
+                read += len(chunk)
+                h.update(chunk)
+    except OSError:
+        return None, read, False  # unreadable (failing drive) — skip, never fatal
+    return (h.hexdigest() if read == size else None), read, False
+
+
+def _file_sha(path: Path, size: int) -> Optional[str]:
+    """Streamed git-blob sha of ``path`` with no budget (None = unreadable)."""
+    return _hash_file(path, size)[0]
+
+
+def _prefix_key(path: Path) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha1(f.read(_PREFIX_BYTES)).digest()
+    except OSError:
+        return None
+
+
+def _walk_files(
+    pending: List[str], deadline: Optional[float]
+) -> Tuple[List[Tuple[str, int, int, Tuple[int, int]]], List[str]]:
+    """Stat-only walk: ``([(path, size, mtime_ns, (dev, ino))], dirs_left)``.
+
+    ``os.scandir`` + one ``stat`` per file and NO file reads. Checks
+    ``deadline`` (a ``time.monotonic()`` value) before every directory read, so
+    the budget bounds the walk too; the directories it did not reach come back
+    in ``dirs_left`` for the caller to resume from. ``.git`` is never entered.
+    """
+    stack = list(pending)
+    out: List[Tuple[str, int, int, Tuple[int, int]]] = []
+    while stack:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue  # unreadable dir (failing drive) — skip, never fatal
+        with it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if e.name != ".git":
+                            stack.append(e.path)
+                        continue
+                    if not e.is_file(follow_symlinks=False):
+                        continue
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                out.append((e.path, st.st_size, st.st_mtime_ns,
+                            (st.st_dev, st.st_ino)))
+    return out, stack
+
+
+def _load_state(path: Optional[Path]) -> Dict[str, Any]:
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}  # corrupt/unreadable cache = cold start, never fatal
+    if not isinstance(data, dict) or data.get("version") != _STATE_VERSION:
+        return {}
+    return data
+
+
+def _save_state(path: Optional[Path], state: Dict[str, Any]) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.tmp"
+        tmp.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        logger.warning("vcs: could not save dedupe state %s: %s", path, exc)
+
+
+def dedupe_report(
+    paths: List[Path],
+    *,
+    min_size: int = 1,
+    budget_s: Optional[float] = None,
+    state_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Scan the given trees and report identical-content duplication.
 
-    Returns ``{groups, duplicate_files, wasted_bytes}`` — ``wasted_bytes`` is
-    the size of all but the first copy of each group (what a within-filesystem
-    hard-link / dedup would reclaim). Files identical across TWO trees (D: and
-    C:, say) can't be hard-linked (different filesystems) but the report still
-    names them — that is the duplication the owner flagged.
+    Returns ``{groups, duplicate_files, wasted_bytes, partial, ...}`` —
+    ``wasted_bytes`` is the size of all but the first copy of each group (what
+    a within-filesystem hard-link / dedup would reclaim). Files identical
+    across TWO trees (D: and C:, say) can't be hard-linked (different
+    filesystems) but the report still names them.
+
+    Cost model (issue #20275: 1.9 M files / 128 GB over a 9p link timed out at
+    300 s when every file was read and hashed):
+
+      - the walk is ``stat()`` only; files below ``min_size`` are never read;
+      - only files sharing an exact size with another file can be duplicates,
+        so only same-size groups are read — first a 64 KiB prefix, then a full
+        streamed hash for prefix collisions, largest sizes first;
+      - paths already hard-linked to one inode count once (no false waste);
+      - ``budget_s`` bounds the WHOLE run (walk + hashing). Out of budget, the
+        result is returned with ``partial=True`` instead of being killed;
+        ``wasted_bytes`` is then a lower bound;
+      - a full hash is abandoned between 1 MiB chunks at the deadline; with a
+        measured throughput, a file that cannot finish in the time left ends
+        the run (the next run starts on it), and one that cannot finish in a
+        whole budget is skipped for the pass and counted in
+        ``skipped_too_large``;
+      - ``state_path`` persists the unfinished walk, the inventory, the
+        throughput and a ``path -> (size, mtime_ns, sha)`` cache — checkpointed
+        every few seconds while hashing, pruned only when a pass completes — so
+        the next run RESUMES and an unchanged file is not re-read.
     """
-    combined: Dict[str, List[str]] = {}
-    for root in paths:
-        if not root.exists():
-            continue
-        for sha, found in scan_tree(root).items():
-            combined.setdefault(sha, []).extend(found)
-    groups = {sha: p for sha, p in combined.items() if len(p) > 1}
-    duplicate_files = sum(len(p) - 1 for p in groups.values())
-    wasted = 0
-    for _sha, p in groups.items():
-        try:
-            wasted += (len(p) - 1) * Path(p[0]).stat().st_size
-        except OSError:
-            continue
-    return {"groups": len(groups), "duplicate_files": duplicate_files,
-            "wasted_bytes": wasted}
+    started = time.monotonic()
+    deadline = None if budget_s is None else started + float(budget_s)
+    state = _load_state(state_path)
+    shas: Dict[str, List[Any]] = state.get("shas", {})
+    inventory: Dict[str, List[Any]] = state.get("inventory", {})
+    roots_key = sorted(str(r) for r in paths)
+    if state.get("roots") != roots_key or "pending" not in state:
+        inventory = {}
+        pending = [str(r) for r in paths if r.exists()]
+    else:
+        pending = list(state["pending"])
+
+    found, pending = _walk_files(pending, deadline)
+    for p, size, mtime, ino in found:
+        if size >= max(1, min_size):
+            inventory[p] = [size, mtime, ino[0], ino[1]]
+
+    # Measured read throughput (bytes/s), carried across runs: it decides
+    # whether a full hash can finish in the time left.
+    bps: float = float(state.get("bps") or 0.0)
+
+    def _save(pend: Optional[List[str]], inv: Dict[str, List[Any]]) -> None:
+        # pend=None = the pass finished: no resume point, the next run walks
+        # afresh. Only THEN is the sha cache pruned (to files the finished pass
+        # saw): a walk spanning several runs holds only the dirs reached so
+        # far, and pruning against that would drop every unvisited file's sha.
+        keep = ({p: v for p, v in shas.items() if p in inventory}
+                if pend is None else shas)
+        st: Dict[str, Any] = {"version": _STATE_VERSION, "roots": roots_key,
+                              "inventory": inv, "shas": keep, "bps": bps}
+        if pend is not None:
+            st["pending"] = pend
+        _save_state(state_path, st)
+
+    base: Dict[str, Any] = {"files_considered": len(inventory), "files_hashed": 0,
+                            "cache_hits": 0, "walk_complete": not pending,
+                            "skipped_too_large": 0, "skipped_too_large_bytes": 0}
+    if pending:
+        _save(pending, inventory)
+        return {"groups": 0, "duplicate_files": 0, "wasted_bytes": 0,
+                "partial": True, "elapsed_s": round(time.monotonic() - started, 1),
+                **base}
+
+    by_size: Dict[int, List[str]] = {}
+    seen_inode: set = set()
+    for p, (size, _m, dev, ino) in inventory.items():
+        if ino:  # 0 = platform gives no inode (Windows scandir) — no collapse
+            if (dev, ino) in seen_inode:
+                continue
+            seen_inode.add((dev, ino))
+        by_size.setdefault(int(size), []).append(p)
+
+    def _over() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    def _cached(p: str, size: int) -> Optional[str]:
+        c = shas.get(p)
+        if c and c[0] == size and c[1] == inventory[p][1]:
+            return str(c[2])
+        return None
+
+    groups: Dict[str, List[str]] = {}
+    partial = False
+    hashed = hits = too_large = too_large_bytes = 0
+    read_bytes = 0
+    read_s = 0.0
+    last_ckpt = time.monotonic()
+    for size in sorted((s for s, m in by_size.items() if len(m) > 1),
+                       reverse=True):
+        if _over():
+            partial = True
+            break
+        members = by_size[size]
+        if size > _PREFIX_BYTES and any(_cached(p, size) is None for p in members):
+            pref: Dict[bytes, List[str]] = {}
+            for p in members:
+                if _over():
+                    partial = True
+                    break
+                k = _prefix_key(Path(p))
+                if k is not None:
+                    pref.setdefault(k, []).append(p)
+            if partial:
+                break
+            members = [p for g in pref.values() if len(g) > 1 for p in g]
+        for p in members:
+            if _over():
+                partial = True
+                break
+            sha = _cached(p, size)
+            if sha is not None:
+                hits += 1
+            else:
+                if bps > 0 and budget_s is not None:
+                    need = size / bps
+                    if need > float(budget_s):
+                        # Cannot finish inside ANY single run: skip it for
+                        # this pass (reported) so it never stalls the rest.
+                        too_large += 1
+                        too_large_bytes += size
+                        continue
+                    if deadline is not None and need > deadline - time.monotonic():
+                        partial = True  # next run starts here with a full budget
+                        break
+                t0 = time.monotonic()
+                sha, nread, timed_out = _hash_file(Path(p), size, deadline)
+                read_bytes += nread
+                read_s += time.monotonic() - t0
+                if read_s > 0.5 and read_bytes:
+                    bps = read_bytes / read_s
+                if timed_out:
+                    partial = True
+                    break
+                hashed += 1
+                if sha is not None:
+                    shas[p] = [size, inventory[p][1], sha]
+            if sha is not None:
+                groups.setdefault(sha, []).append(p)
+            if time.monotonic() - last_ckpt >= _CHECKPOINT_S:
+                _save([], inventory)  # an external kill keeps these hashes
+                last_ckpt = time.monotonic()
+        if partial:
+            break
+
+    dup = {s: g for s, g in groups.items() if len(g) > 1}
+    # A finished pass restarts the walk next run; an unfinished one resumes the
+    # hashing over the same inventory (the sha cache makes that cheap).
+    if partial:
+        _save([], inventory)
+    else:
+        _save(None, {})
+    base.update(files_hashed=hashed, cache_hits=hits,
+                skipped_too_large=too_large, skipped_too_large_bytes=too_large_bytes)
+    return {
+        "groups": len(dup),
+        "duplicate_files": sum(len(g) - 1 for g in dup.values()),
+        "wasted_bytes": sum((len(g) - 1) * int(inventory[g[0]][0])
+                            for g in dup.values()),
+        "partial": partial,
+        "elapsed_s": round(time.monotonic() - started, 1),
+        **base,
+    }
 
 
 # ── reclaim: actually collapse the duplicates ─────────────────────────────
@@ -268,12 +530,14 @@ def reclaim(paths: List[Path], *, dry_run: bool = True) -> Dict[str, int]:
                 continue  # never hash/link git internals (worktrees, submodules)
             try:
                 st = path.stat()
-                data = path.read_bytes()
             except OSError:
                 continue  # unreadable (failing drive) — skip, never fatal
+            sha = _file_sha(path, st.st_size)  # streamed: never a whole GGUF in RAM
+            if sha is None:
+                continue
             candidates.append({
                 "path": str(path.resolve()),
-                "sha": blob_sha(data),
+                "sha": sha,
                 "dev": st.st_dev,
                 "size": st.st_size,
             })
