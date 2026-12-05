@@ -158,9 +158,14 @@ def test_shallow_clone_is_flagged_and_graph_step_is_skipped(tmp_path, capsys):
     assert cli.main(["caches", "--repo", str(dst), "--json"]) == 1
     rep = json.loads(capsys.readouterr().out)
     assert rep["shallow"]["shallow"] is True and any(f["kind"] == "shallow" for f in rep["findings"])
-    assert cli.main(["maintenance", "--repo", str(dst), "--apply", "--commit-graph"]) == 1
+    # a shallow skip is a WARNING, not a failed run (#20570: the hourly unit went red for
+    # days while the repack succeeded); `awgit caches` above still exits 1 on shallowness
+    assert cli.main(["maintenance", "--repo", str(dst), "--apply", "--commit-graph"]) == 0
     out = capsys.readouterr().out
-    assert "NOT DONE" in out and "shallow" in out
+    assert "SKIPPED" in out and "WARNING" in out and "shallow" in out
+    res = cm.apply(dst / ".git", commit_graph=True)
+    assert res["ok"] is True and res["commit_graph"]["ok"] is False
+    assert res["commit_graph"]["shallow"] is True and res["warnings"]
     assert not (dst / ".git/objects/info/commit-graph").exists()
     assert not (dst / ".git/objects/info/commit-graphs").exists(), "awgit did not run git commit-graph write"
     # git itself, for the record: it exits 0 and writes nothing in a shallow repo

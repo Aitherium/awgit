@@ -4,6 +4,12 @@ All notable changes to `awgit` are recorded here.
 
 ## [Unreleased]
 
+- `awgit maintenance --apply --commit-graph` on a shallow repo now exits 0. The skipped
+  graph step prints `SKIPPED (warning, run still ok)` and a `WARNING` line, and lands in
+  `warnings` in `--json`. Before this, a successful repack still exited 1 and the hourly
+  host unit stayed red for days (#20570). `awgit caches` still exits 1 on shallowness,
+  because that is the check that owns it.
+
 - Cache guard, round 3. A stale multi-pack-index made `multi-pack-index repack` a no-op on
   a partial clone (28 -> 28): it only selects packs the MIDX lists. `awgit maintenance
   --repack` now compares the pack `.idx` names with the MIDX PNAM chunk (file reads only)

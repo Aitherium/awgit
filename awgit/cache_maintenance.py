@@ -184,7 +184,7 @@ def apply(git_dir: Path, *, repack: bool = False, commit_graph: bool = False, fu
     """Execute the plan under the cache lock. ``run_cmd(argv) -> returncode`` is a test seam."""
     res: Dict[str, Any] = {"ok": False, "refused": "", "removed": [], "freed_bytes": 0,
                            "gc_pid_removed": False, "healed": [], "repack": None,
-                           "commit_graph": None, "errors": []}
+                           "commit_graph": None, "errors": [], "warnings": []}
     why = host_maintenance_fresh(now)
     if why:
         res["refused"] = why
@@ -246,9 +246,12 @@ def apply(git_dir: Path, *, repack: bool = False, commit_graph: bool = False, fu
             ci.record({"action": "maintenance", "git_dir": str(git_dir), "removed": res["removed"],
                        "freed_bytes": res["freed_bytes"], "gc_pid_removed": res["gc_pid_removed"],
                        "repack": res["repack"], "commit_graph": res["commit_graph"]})
+        cg = res["commit_graph"]
+        if cg is not None and cg.get("shallow"):
+            res["warnings"].append(f"commit-graph not written: {cg.get('skipped')}")
         res["ok"] = (not res["errors"]
                      and (res["repack"] is None or bool(res["repack"].get("ok")))
-                     and (res["commit_graph"] is None or bool(res["commit_graph"].get("ok"))))
+                     and (cg is None or bool(cg.get("ok")) or bool(cg.get("shallow"))))
         return res
     finally:
         lk.release()
@@ -369,8 +372,12 @@ def _commit_graph(git_dir: Path, run_cmd: Any, full: bool) -> Dict[str, Any]:
                            "argv": commit_graph_argv(git_dir, full)}
     sh = ci.shallow_state(git_dir)
     if sh.get("shallow"):
-        # git exits 0 and writes nothing here; reporting "ok" would be the lie
+        # git exits 0 and writes nothing here; reporting "ok" would be the lie. It is
+        # still a WARNING, not a failure of the run: nothing broke, the repo's own
+        # state makes the step impossible, and `awgit caches` reports shallowness as
+        # its own finding. Failing here turned an hourly unit red for days (#20570).
         out["skipped"] = ci.shallow_message(sh)
+        out["shallow"] = True
         return out
     refuse = _busy_or_live_gc(git_dir)
     if refuse:
@@ -505,8 +512,12 @@ def _render_result(res: Dict[str, Any]) -> List[str]:
         if cg.get("ok"):
             lines.append(f"graph     ok ({cg['mode']}): {cg['layers_before']} -> {cg['layers']} layer(s), "
                          f"{_mb(cg['bytes'])}, filters yes, {cg['seconds']}s")
+        elif cg.get("shallow"):
+            lines.append(f"graph     SKIPPED (warning, run still ok): {cg.get('skipped')}")
         else:
             lines.append(f"graph     NOT DONE: {cg.get('skipped') or cg.get('refused') or cg}")
+    for w in res.get("warnings") or []:
+        lines.append(f"WARNING   {w}")
     return lines
 
 
