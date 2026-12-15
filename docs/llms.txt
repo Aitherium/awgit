@@ -12,6 +12,8 @@ pip install awgit
 
 ## In Claude Code
 
+- mcp: `awgit mcp` (awsh)
+- command: `awgit lease status` (awsh)
 - mcp: `awgit mcp`
 
 ## Use it in 30 seconds
