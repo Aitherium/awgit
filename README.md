@@ -339,7 +339,7 @@ cd awgit && python -m pytest tests/ -q
 
 ## License
 
-Apache-2.0. Built by Aitherium — the git that scales to agents.
+MIT + NO CLAUDE License (MITNC-1.0) (`LicenseRef-MITNC-1.0`, see `LICENSE`). Built by Aitherium — the git that scales to agents.
 
 ---
 
