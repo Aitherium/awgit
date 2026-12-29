@@ -36,6 +36,7 @@ awgit commit -m "fix parser" # git commit, lease-checked and captured
 awgit push                   # one pull request per commit (dry run; --apply)
 awgit absorb                 # route pending edits into the commits they belong to
 awgit pr wait 42 --for merged
+awgit pr land 42 --method merge --exclude 43   # land a stacked chain bottom-up
 ```
 
 There is no `awgit pr create`. **Push is how a pull request is opened**, and
@@ -115,6 +116,20 @@ and a review recorded for that same commit. The owner can pass
 `--owner-override "<reason>"` from an interactive terminal; the override is
 logged and posted on the commit. List your repository's verify and review
 commands in `.github/merge-guard-hints.txt` and the refusal prints them.
+
+### Landing a stack
+
+`awgit pr land <top> --repo OWNER/REPO` lands a chain of stacked PRs in order.
+It walks each PR's base down to the trunk, lands the connected tree **bottom-
+up**, and after every merge **retargets each child onto the trunk before
+landing it** — GitHub does not do that itself, and merging bottom-up without it
+lands the work in the parent's branch instead of the trunk. The tree may
+branch: a sibling and its children land beside the walked chain. Each PR goes
+through the same guard as `awgit pr merge`; if no review is recorded the
+repository's `pr_local_review.py` is run first. `--exclude <n>` (repeatable)
+stops before that PR, retargets it onto the trunk, and leaves it open.
+`--dry-run` prints the order and retargets without merging. A conflict, a
+refusal or a closed parent stops the run and names exactly where.
 
 Node ids come from capture, so comment on a node the diff showed you
 (`awgit diff <a> <b> --json`).

@@ -1765,6 +1765,8 @@ def _cmd_pr(args: argparse.Namespace) -> int:
         return 2
     if args.pr_cmd == "wait":
         return _cmd_pr_wait(args)
+    if args.pr_cmd == "land":
+        return _cmd_pr_land(args)
     if args.pr_cmd == "merge":
         # Unresolved review threads BLOCK the merge. "Merge and follow up" is
         # how an objection becomes a TODO nobody files — the thread is right
@@ -1797,7 +1799,9 @@ def _cmd_pr(args: argparse.Namespace) -> int:
                 print("awgit: refusing to merge — could not tell which pull request "
                       "this is, so its verification cannot be read.", file=sys.stderr)
                 return 2
-            verdict = mergeguard.guard(repo, number, override)
+            verdict = mergeguard.guard(
+                repo, number, override,
+                allow_hosted_on_error=bool(getattr(args, "allow_hosted_on_error", False)))
             if verdict != 0:
                 return verdict
         args.rest = with_merge_method(args.rest)
@@ -1820,23 +1824,30 @@ def with_merge_method(rest: list) -> list:
     return list(rest) + ["--squash"]
 
 
-def _cmd_pr_wait(args: argparse.Namespace) -> int:
+def _wait_for_pr(number: int, for_state: str, repo: str = "", timeout: int = 1800,
+                 interval: int = 15) -> int:
     """Block until a PR reaches a state. Exit 0 when it does, 124 on timeout.
 
     124 is what `timeout(1)` returns, so an agent loop or a CI step can tell
     "it happened" from "I gave up" without parsing anything. Returning 1 for
     both would make a slow merge indistinguishable from a rejected one.
+
+    `repo` is empty when the caller is standing in the repository (the plain
+    `awgit pr wait` case); stack landing passes it because it runs from another
+    checkout.
     """
     import json as _json
     import time as _time
 
     field = {"merged": "state", "checks": "statusCheckRollup",
-             "mergeable": "mergeable"}[args.for_state]
-    deadline = _time.monotonic() + args.timeout
+             "mergeable": "mergeable"}[for_state]
+    argv = ["gh", "pr", "view", str(number), "--json", field]
+    if repo:
+        argv += ["--repo", repo]
+    deadline = _time.monotonic() + timeout
     while True:
         proc = subprocess.run(
-            ["gh", "pr", "view", str(args.number), "--json", field],
-            capture_output=True, text=True, encoding="utf-8", errors="replace")
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             print(f"awgit: gh pr view failed: {proc.stderr.strip()}", file=sys.stderr)
             return 2
@@ -1844,26 +1855,300 @@ def _cmd_pr_wait(args: argparse.Namespace) -> int:
             data = _json.loads(proc.stdout or "{}")
         except ValueError:
             data = {}
-        if args.for_state == "merged" and str(data.get("state", "")).upper() == "MERGED":
-            print(f"awgit: #{args.number} merged")
+        if for_state == "merged" and str(data.get("state", "")).upper() == "MERGED":
+            print(f"awgit: #{number} merged")
             return 0
         mergeable = str(data.get("mergeable", "")).upper()
-        if args.for_state == "mergeable" and mergeable == "MERGEABLE":
-            print(f"awgit: #{args.number} is mergeable")
+        if for_state == "mergeable" and mergeable == "MERGEABLE":
+            print(f"awgit: #{number} is mergeable")
             return 0
-        if args.for_state == "checks":
+        if for_state == "checks":
             rollup = data.get("statusCheckRollup") or []
             states = {str(c.get("conclusion") or c.get("state") or "").upper()
                       for c in rollup}
             if rollup and not (states & {"", "PENDING", "IN_PROGRESS", "QUEUED"}):
                 ok = not (states & {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT"})
-                print(f"awgit: #{args.number} checks {'passed' if ok else 'FAILED'}")
+                print(f"awgit: #{number} checks {'passed' if ok else 'FAILED'}")
                 return 0 if ok else 1
         if _time.monotonic() >= deadline:
-            print(f"awgit: timed out after {args.timeout}s waiting for "
-                  f"{args.for_state} on #{args.number}", file=sys.stderr)
+            print(f"awgit: timed out after {timeout}s waiting for "
+                  f"{for_state} on #{number}", file=sys.stderr)
             return 124
-        _time.sleep(args.interval)
+        _time.sleep(interval)
+
+
+def _cmd_pr_wait(args: argparse.Namespace) -> int:
+    return _wait_for_pr(args.number, args.for_state,
+                        getattr(args, "repo", "") or "",
+                        args.timeout, args.interval)
+
+
+def _gh_proc(argv: list, timeout: int = 180):
+    """Run one gh invocation the way this CLI already does: captured, never a tty."""
+    try:
+        return subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8",
+                              encoding="utf-8", errors="replace", timeout=timeout)
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(argv, 127, "", str(exc))
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", f"timed out after {timeout}s")
+
+
+def _method_flag(method: str) -> str:
+    return "--squash" if method == "squash" else "--merge"
+
+
+def _find_dev_tool(name: str) -> "str | None":
+    """Find a repository dev tool from a checkout OR from an agent snapshot.
+
+    awgit's live install is an extracted package snapshot (refresh_agent_tools
+    writes `.aither-snapshot.json` with the real `repo_root`), so the tools live
+    outside the snapshot's own tree. Resolve through the marker first, then the
+    source layout, then the deploy tree.
+    """
+    import json as _json
+    import os
+    from pathlib import Path
+
+    roots = []
+    override = os.environ.get("AITHER_DEV_TOOLS")
+    if override:
+        roots.append(Path(override))
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        marker = parent / ".aither-snapshot.json"
+        if marker.is_file():
+            try:
+                root = _json.loads(marker.read_text(encoding="utf-8")).get("repo_root")
+            except (OSError, ValueError):
+                root = ""
+            if root:
+                roots.append(Path(root) / "AitherOS" / "dev" / "tools")
+            break
+    for parent in here.parents:
+        if (parent / "AitherOS" / "dev" / "tools").is_dir():
+            roots.append(parent / "AitherOS" / "dev" / "tools")
+            break
+    roots.append(Path(r"C:\AitherOS-Fresh\AitherOS\dev\tools"))
+    for root in roots:
+        candidate = root / name
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _open_prs(repo: str) -> "tuple[dict | None, str]":
+    """Every open PR in the repository as {number: PrRef}; (None, why) on failure."""
+    import json as _json
+
+    from awgit import land as landmod
+
+    proc = _gh_proc(["pr", "list", "--repo", repo, "--state", "open",
+                     "--limit", "400", "--json",
+                     "number,title,baseRefName,headRefName,isDraft,headRefOid,state"])
+    if proc.returncode != 0:
+        return None, f"gh pr list failed: {(proc.stderr or '').strip() or proc.returncode}"
+    try:
+        rows = _json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        return None, f"gh pr list returned unreadable JSON: {exc}"
+    prs = {}
+    for row in rows:
+        try:
+            number = int(row["number"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        prs[number] = landmod.PrRef(
+            number=number,
+            base=str(row.get("baseRefName") or ""),
+            head=str(row.get("headRefName") or ""),
+            title=str(row.get("title") or ""),
+            state=str(row.get("state") or "OPEN"),
+            is_draft=bool(row.get("isDraft")),
+            head_sha=str(row.get("headRefOid") or ""),
+        )
+    return prs, ""
+
+
+def _merged_sha(repo: str, number: int) -> str:
+    """The merge commit's SHA once GitHub reports the PR merged; '' otherwise."""
+    import json as _json
+
+    proc = _gh_proc(["pr", "view", str(number), "--repo", repo, "--json",
+                     "state,mergeCommit"])
+    if proc.returncode != 0:
+        return ""
+    try:
+        doc = _json.loads(proc.stdout or "{}")
+    except ValueError:
+        return ""
+    if str(doc.get("state") or "").upper() != "MERGED":
+        return ""
+    return str((doc.get("mergeCommit") or {}).get("oid") or "")
+
+
+def _ensure_evidence(repo: str, number: int, args: argparse.Namespace) -> str:
+    """Make the merge guard's two questions answerable, or return why they are not.
+
+    The guard needs a verification and a recorded review. Verification is read,
+    never invented: a `local-verify` failure or a missing hosted pass is
+    reported and the run stops. Only the REVIEW is actively produced, by the
+    repository's own `pr_local_review.py`, and only when none is recorded — the
+    same tool the owner's merge protocol names for that job.
+    """
+    from awgit import mergeguard
+
+    facts = mergeguard.fetch(repo, number)
+    why_v, why_r = mergeguard.blocking_reasons(facts, allow_hosted_on_error=True)
+    if why_v:
+        return "merge guard: " + "; ".join(why_v)
+    if not why_r:
+        return ""
+    if getattr(args, "no_review", False):
+        return "no usable review and --no-review was given: " + "; ".join(why_r)
+    tool = _find_dev_tool("pr_local_review.py")
+    if not tool:
+        return ("no usable review and pr_local_review.py could not be found "
+                "(set AITHER_DEV_TOOLS)")
+    print(f"awgit: #{number} has no usable review — running pr_local_review.py")
+    cmd = [sys.executable, tool, str(number), "-R", repo, "--comment"]
+    budget = int(getattr(args, "review_budget", 0) or 0)
+    if budget:
+        cmd += ["--budget", str(budget)]
+    try:
+        proc = subprocess.run(cmd, timeout=(budget + 300) if budget else 2100)
+    except subprocess.TimeoutExpired:
+        return "pr_local_review.py timed out"
+    # The reviewer exits 0 (clean), 1 (blocker), 2 (could not judge), 3 (partial).
+    # Whatever it wrote is re-read through the guard, so its own exit code is
+    # not trusted as the verdict.
+    facts = mergeguard.fetch(repo, number)
+    why_v, why_r = mergeguard.blocking_reasons(facts, allow_hosted_on_error=True)
+    if why_v:
+        return "merge guard: " + "; ".join(why_v)
+    if why_r:
+        return (f"the review did not record a usable verdict (reviewer exit "
+                f"{proc.returncode}): " + "; ".join(why_r))
+    return ""
+
+
+def _cmd_pr_land(args: argparse.Namespace) -> int:
+    """Land a stack of dependent PRs bottom-up, retargeting each child first.
+
+    See `awgit/land.py` for why this exists and how the tree is ordered. This
+    function is the executor: it talks to GitHub and nothing else.
+    """
+    from awgit import land as landmod
+    from awgit import mergeguard
+
+    repo = getattr(args, "repo", "") or mergeguard.repo_from([]) or ""
+    if not repo:
+        print("awgit: refusing to land — could not tell which repository this "
+              "is; pass --repo", file=sys.stderr)
+        return 2
+    prs, problem = _open_prs(repo)
+    if prs is None:
+        print(f"awgit: refusing to land — {problem}", file=sys.stderr)
+        return 2
+    plan = landmod.plan(args.top, prs,
+                        exclude=set(getattr(args, "exclude", []) or ()))
+    if plan.problem:
+        print(f"awgit: cannot plan a landing for #{args.top}: {plan.problem}",
+              file=sys.stderr)
+        return 2
+    method = getattr(args, "method", "squash")
+    if getattr(args, "dry_run", False):
+        print("awgit: dry run — nothing will be merged")
+        for line in landmod.render(plan, method):
+            print(line)
+        return 0
+    return _execute_land(plan, repo, args)
+
+
+def _execute_land(plan, repo: str, args: argparse.Namespace) -> int:
+    """Land each step in order, stopping at the first refusal."""
+    landed = []
+    stopped = None
+    for step in plan.steps:
+        number = step.pr.number
+        if step.action == "refuse-closed":
+            stopped = (number, "the pull request is closed (not merged), so the "
+                               "stack above it cannot be landed")
+            break
+        try:
+            if step.merge:
+                if step.retarget_base:
+                    proc = _gh_proc(["pr", "edit", str(number), "--repo", repo,
+                                     "--base", step.retarget_base])
+                    if proc.returncode != 0:
+                        stopped = (number, f"retarget to {step.retarget_base} failed: "
+                                           f"{(proc.stderr or '').strip()}")
+                        break
+                    print(f"awgit: retargeted #{number} -> {step.retarget_base}")
+                if step.pr.is_draft:
+                    proc = _gh_proc(["pr", "ready", str(number), "--repo", repo])
+                    if proc.returncode != 0:
+                        stopped = (number, f"marking ready failed: "
+                                           f"{(proc.stderr or '').strip()}")
+                        break
+                    print(f"awgit: #{number} marked ready (was a draft)")
+                wait_rc = _wait_for_pr(number, "mergeable", repo,
+                                       args.timeout, args.interval)
+                if wait_rc != 0:
+                    stopped = (number, "never became mergeable"
+                               if wait_rc == 124 else "mergeability could not be read")
+                    break
+                why = _ensure_evidence(repo, number, args)
+                if why:
+                    stopped = (number, why)
+                    break
+                # Merge through `awgit pr merge`'s own path: same guard, same
+                # merge-method rule, same gh invocation. Never a bare
+                # `gh pr merge` that skips what this command just checked.
+                merge_args = argparse.Namespace(
+                    cmd="pr", pr_cmd="merge",
+                    rest=[str(number), "--repo", repo, _method_flag(args.method)],
+                    allow_hosted_on_error=True)
+                rc = _cmd_pr(merge_args)
+                if rc != 0:
+                    stopped = (number, f"merge refused or failed (exit {rc})")
+                    break
+        except Exception as exc:  # noqa: BLE001 — report the stop, never merge on
+            stopped = (number, f"{type(exc).__name__}: {exc}")
+            break
+        sha = _merged_sha(repo, number) if step.merge else ""
+        print(f"awgit: landed #{number}" + (f"  {sha}" if sha else ""))
+        landed.append({"number": number, "sha": sha})
+
+    # Excluded PRs are NOT landed, but a child of something we did land would
+    # otherwise dangle on a branch that is gone (check_pr_stack_targets PST001).
+    for step in plan.excluded:
+        if step.retarget_base:
+            proc = _gh_proc(["pr", "edit", str(step.pr.number), "--repo", repo,
+                             "--base", step.retarget_base])
+            if proc.returncode == 0:
+                print(f"awgit: retargeted #{step.pr.number} -> "
+                      f"{step.retarget_base} (excluded; not landed)")
+            else:
+                print(f"awgit: could not retarget excluded #{step.pr.number}: "
+                      f"{(proc.stderr or '').strip()}", file=sys.stderr)
+
+    if stopped:
+        number, why = stopped
+        print(f"awgit: STOPPED before #{number}: {why}", file=sys.stderr)
+        _print_landed(landed)
+        return 1
+    _print_landed(landed)
+    return 0
+
+
+def _print_landed(landed: list) -> None:
+    if not landed:
+        print("awgit: landed 0 pull requests")
+        return
+    tail = ", ".join(f"#{d['number']} {d['sha'][:12] or '(sha unread)'}"
+                     for d in landed)
+    print(f"awgit: landed {len(landed)} pull request(s): {tail}")
 
 
 def _cmd_absorb(args: argparse.Namespace) -> int:
@@ -2908,10 +3193,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_wait = prsub.add_parser(
         "wait", help="block until a PR is merged/mergeable/checked (124 on timeout)")
     p_wait.add_argument("number", type=int)
+    p_wait.add_argument("--repo", default="", help="OWNER/REPO (default: this checkout's)")
     p_wait.add_argument("--for", dest="for_state", default="merged",
                         choices=("merged", "mergeable", "checks"))
     p_wait.add_argument("--timeout", type=int, default=1800)
     p_wait.add_argument("--interval", type=int, default=15)
+    p_land = prsub.add_parser(
+        "land", help="land a stack of dependent PRs bottom-up, retargeting each child")
+    p_land.add_argument("top", type=int,
+                        help="the top PR; the walk follows bases down to the trunk")
+    p_land.add_argument("--repo", default="", help="OWNER/REPO (default: this checkout's)")
+    p_land.add_argument("--method", choices=("merge", "squash"), default="squash",
+                        help="GitHub merge method (default: squash)")
+    p_land.add_argument("--exclude", type=int, action="append", default=[],
+                        help="stop before this PR (repeatable); it is retargeted, not landed")
+    p_land.add_argument("--dry-run", action="store_true", dest="dry_run",
+                        help="print the order and retargets, change nothing")
+    p_land.add_argument("--timeout", type=int, default=1800,
+                        help="seconds to wait for each PR to become mergeable")
+    p_land.add_argument("--interval", type=int, default=15)
+    p_land.add_argument("--review-budget", type=int, default=0, dest="review_budget",
+                        help="passed to pr_local_review.py when a review is needed")
+    p_land.add_argument("--no-review", action="store_true", dest="no_review",
+                        help="do not run the reviewer; refuse if no review is recorded")
 
     p_absorb = sub.add_parser(
         "absorb", help="fold pending changes into the commits that own them")

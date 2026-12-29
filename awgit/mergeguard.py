@@ -15,7 +15,9 @@ The guard asks GitHub two questions about the pull request's HEAD commit:
    ``failure`` refuses the merge whatever the hosted checks say. ``error`` and
    ``pending`` mean the local lane could not judge that pull request (a tree it
    has no suite for, a run still going) — that is not a verdict, so the hosted
-   checks are asked instead.
+   checks are asked instead. ``allow_hosted_on_error`` was the stack-landing
+   (``awgit pr land``) opt-in for exactly that fall-through before every caller
+   got it; the parameter is kept for its callers and no longer changes a verdict.
 2. **Was it reviewed?** Either a GitHub review exists for that same commit, or a
    local review record exists for it: a JSON file at ``review_record_path()``
    with ``head_sha`` and ``verdict``. Findings are graded blocker / major /
@@ -239,8 +241,15 @@ def fetch(repo: str, number: int, run: Runner = _run) -> Facts:
     return facts
 
 
-def _verification(facts: Facts) -> "tuple[str, list]":
-    """('' or what verified it, reasons it is not verified)."""
+def _verification(facts: Facts, allow_hosted_on_error: bool = False) -> "tuple[str, list]":
+    """('' or what verified it, reasons it is not verified).
+
+    `allow_hosted_on_error` is kept for its callers (stack landing, `awgit pr
+    land`): it was the opt-in that let a `local-verify` of `error` fall through
+    to the hosted checks. Every caller gets that fall-through now — `error` and
+    `pending` mean the lane could not judge, not a verdict — so the parameter no
+    longer changes the outcome. `failure` still refuses on its own.
+    """
     local = [s for s in facts.statuses if s.get("context") == VERIFY_CONTEXT]
     state = str(local[0].get("state") or "") if local else ""
     if state == "success":
@@ -383,17 +392,24 @@ def _review(facts: Facts) -> "tuple[str, list]":
     return "", [f"no review recorded for {facts.head_sha[:10]}{hint}"]
 
 
-def evaluate(facts: Facts) -> Decision:
+def evaluate(facts: Facts, allow_hosted_on_error: bool = False) -> Decision:
     """Pure: the same facts always give the same decision."""
     if facts.errors:
         return Decision(False, True, "", "",
                         ["could not judge: " + e for e in facts.errors])
     if not facts.head_sha:
         return Decision(False, True, "", "", ["could not judge: no head commit"])
-    verified_by, why_v = _verification(facts)
+    verified_by, why_v = _verification(facts, allow_hosted_on_error)
     reviewed_by, why_r = _review(facts)
     reasons = why_v + why_r
     return Decision(not reasons, False, verified_by, reviewed_by, reasons)
+
+
+def blocking_reasons(facts: Facts, allow_hosted_on_error: bool = False) -> "tuple[list, list]":
+    """(verification reasons, review reasons) — so a caller can tell whether a
+    missing REVIEW is the only thing standing in the way and run the reviewer,
+    without re-implementing either half of the guard."""
+    return (_verification(facts, allow_hosted_on_error)[1], _review(facts)[1])
 
 
 HINTS_FILE = ".github/merge-guard-hints.txt"
@@ -532,11 +548,12 @@ def repo_from(rest: list, run: Runner = _run) -> Optional[str]:
 def guard(repo: str, number: int, override_reason: Optional[str] = None, *,
           run: Runner = _run, is_tty: Optional[bool] = None,
           confirm: Optional[Callable[[str], str]] = None,
+          allow_hosted_on_error: bool = False,
           out=None) -> int:
     """0 = merge may proceed. 1 = refused. 2 = could not judge (also a refusal)."""
     out = out or sys.stderr
     facts = fetch(repo, number, run)
-    decision = evaluate(facts)
+    decision = evaluate(facts, allow_hosted_on_error)
     print(explain(facts, decision, None if decision.allowed else load_hints(run)),
           file=out)
     if decision.allowed:
