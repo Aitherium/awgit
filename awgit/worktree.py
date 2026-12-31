@@ -84,22 +84,37 @@ def create(name: str, cwd: Optional[Path] = None,
     root = main_root(cwd)
     if root is None:
         return False, "not a git worktree", None
-    target = (Path(parent) if parent else root / DEFAULT_PARENT) / name
+    clean_name = (name or "").strip()
+    if (
+        not clean_name
+        or clean_name.startswith("-")
+        or "\x00" in clean_name
+        or Path(clean_name).is_absolute()
+        or ".." in Path(clean_name.replace("\\", "/")).parts
+    ):
+        return False, f"invalid worktree name {name!r}", None
+    eff_branch = (branch or clean_name).strip()
+    if not eff_branch or eff_branch.startswith("-"):
+        return False, f"invalid branch name {eff_branch!r}", None
+    base_parent = (Path(parent) if parent else root / DEFAULT_PARENT).resolve()
+    target = (base_parent / clean_name).resolve()
+    if target == base_parent or base_parent not in target.parents:
+        return False, f"worktree name {name!r} escapes {base_parent}", None
     if target.exists():
         return False, f"{target} already exists", target
     if sparse:
-        return _create_sparse(root, target, at, branch or name, sparse)
+        return _create_sparse(root, target, at, eff_branch, sparse)
     # --no-track: an upstream for an agent branch is a `[branch "x"]` section in
     # the SHARED .git/config -- one more rewrite of that file per tree, and a file
     # that grew to 30 KB across 256 worktrees before a crash zeroed it
     # (config_integrity.py). Nothing here relies on the upstream; `awgit ship` /
     # `git push -u` set the real one when the branch is published.
-    proc = _git(cwd, "worktree", "add", "--no-track", "-b", branch or name, str(target), at)
+    proc = _git(cwd, "worktree", "add", "--no-track", "-b", eff_branch, str(target), at)
     if proc.returncode != 0:
         # git's own message is the useful one (branch exists, dirty index, ...);
         # replacing it with our own would lose the diagnosis.
         return False, (proc.stderr or proc.stdout).strip(), target
-    return True, f"created {target} on branch {branch or name}", target
+    return True, f"created {target} on branch {eff_branch}", target
 
 
 def _cone_dirs(dirs: Sequence[str]) -> Tuple[List[str], str]:

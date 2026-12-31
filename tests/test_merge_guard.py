@@ -289,6 +289,8 @@ def test_the_patch_id_agrees_with_the_review_tool():
     """mergeguard and pr_local_review each carry patch_id; they must agree."""
     import importlib.util
     tool = Path(__file__).resolve().parents[3] / "dev" / "tools" / "pr_local_review.py"
+    if not tool.is_file():
+        pytest.skip(f"monorepo sibling tool absent in standalone checkout: {tool}")
     spec = importlib.util.spec_from_file_location("pr_local_review_patch_pin", tool)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod

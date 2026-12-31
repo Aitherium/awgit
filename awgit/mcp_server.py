@@ -235,6 +235,9 @@ def call_tool(name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     entry = TOOLS.get(name)
     if entry is None:
         return _text({"ok": False, "error": f"unknown tool {name!r}"}, True)
+    if arguments is not None and not isinstance(arguments, dict):
+        return _text({"ok": False, "refused": True,
+                      "error": f"arguments must be an object, got {type(arguments).__name__}"}, True)
     fn, _desc, schema = entry
     args = dict(arguments or {})
     unknown = set(args) - set(schema.get("properties", {}))
@@ -260,10 +263,15 @@ def handle(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     method, mid = msg.get("method"), msg.get("id")
     if mid is None:
         return None  # notifications (initialized, cancelled) need no reply
+    raw_params = msg.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {"jsonrpc": "2.0", "id": mid,
+                "error": {"code": -32602, "message": "params must be an object"}}
+    params: Dict[str, Any] = raw_params or {}
     if method == "initialize":
         from awgit import __version__
 
-        want = (msg.get("params") or {}).get("protocolVersion") or PROTOCOL_VERSION
+        want = params.get("protocolVersion") or PROTOCOL_VERSION
         result: Dict[str, Any] = {
             "protocolVersion": want, "capabilities": {"tools": {}},
             "serverInfo": {"name": "awgit", "version": __version__},
@@ -277,7 +285,6 @@ def handle(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         result = {"tools": [{"name": n, "description": d, "inputSchema": s}
                             for n, (_f, d, s) in TOOLS.items()]}
     elif method == "tools/call":
-        params = msg.get("params") or {}
         result = call_tool(str(params.get("name", "")), params.get("arguments"))
     else:
         return {"jsonrpc": "2.0", "id": mid,

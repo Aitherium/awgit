@@ -1886,7 +1886,7 @@ def _cmd_pr_wait(args: argparse.Namespace) -> int:
 def _gh_proc(argv: list, timeout: int = 180):
     """Run one gh invocation the way this CLI already does: captured, never a tty."""
     try:
-        return subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8",
+        return subprocess.run(["gh", *argv], capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=timeout)
     except FileNotFoundError as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
@@ -1929,7 +1929,6 @@ def _find_dev_tool(name: str) -> "str | None":
         if (parent / "AitherOS" / "dev" / "tools").is_dir():
             roots.append(parent / "AitherOS" / "dev" / "tools")
             break
-    roots.append(Path(r"C:\AitherOS-Fresh\AitherOS\dev\tools"))
     for root in roots:
         candidate = root / name
         if candidate.is_file():
