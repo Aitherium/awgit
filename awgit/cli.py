@@ -1887,7 +1887,7 @@ def _gh_proc(argv: list, timeout: int = 180):
     """Run one gh invocation the way this CLI already does: captured, never a tty."""
     try:
         return subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8",
-                              encoding="utf-8", errors="replace", timeout=timeout)
+                              errors="replace", timeout=timeout)
     except FileNotFoundError as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
     except subprocess.TimeoutExpired:
@@ -1903,8 +1903,8 @@ def _find_dev_tool(name: str) -> "str | None":
 
     awgit's live install is an extracted package snapshot (refresh_agent_tools
     writes `.aither-snapshot.json` with the real `repo_root`), so the tools live
-    outside the snapshot's own tree. Resolve through the marker first, then the
-    source layout, then the deploy tree.
+    outside the snapshot's own tree. Resolve through ``AITHER_DEV_TOOLS``
+    (when set), then the marker, then the source layout.
     """
     import json as _json
     import os
@@ -1929,7 +1929,6 @@ def _find_dev_tool(name: str) -> "str | None":
         if (parent / "AitherOS" / "dev" / "tools").is_dir():
             roots.append(parent / "AitherOS" / "dev" / "tools")
             break
-    roots.append(Path(r"C:\AitherOS-Fresh\AitherOS\dev\tools"))
     for root in roots:
         candidate = root / name
         if candidate.is_file():

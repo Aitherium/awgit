@@ -58,8 +58,9 @@ MAINT_LOCK_ENV = "AITHER_MAINT_LOCK"
 #: rounds of ``multi-pack-index repack``: batch sizes in bytes. Never 0 (see module doc).
 MIDX_BATCHES = (1 << 30, 512 << 20, 256 << 20)
 #: argv fragments of other git processes that write the same caches / packs
-_WRITER_VERBS = (("gc",), ("repack",), ("multi-pack-index", "write"), ("multi-pack-index", "expire"),
-                 ("multi-pack-index", "repack"), ("commit-graph", "write"), ("prune",), ("pack-refs",))
+_WRITER_VERBS = (("gc",), ("repack",), ("maintenance",), ("multi-pack-index", "write"),
+                 ("multi-pack-index", "expire"), ("multi-pack-index", "repack"),
+                 ("commit-graph", "write"), ("prune",), ("pack-refs",))
 
 
 def maint_lock_path() -> Path:

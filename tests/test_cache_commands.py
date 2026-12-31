@@ -27,8 +27,22 @@ from awgit import cli  # noqa: E402
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    p = subprocess.run(["git", "-c", "user.email=t@e.com", "-c", "user.name=T", *args],
-                       cwd=str(repo), capture_output=True, text=True, env=env)
+    p = subprocess.run(
+        [
+            "git",
+            "-c", "user.email=t@e.com",
+            "-c", "user.name=T",
+            "-c", "maintenance.auto=false",
+            "-c", "gc.auto=0",
+            *args,
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
     if check and p.returncode != 0:
         raise AssertionError(f"git {' '.join(args)}: {p.stderr}")
     return p

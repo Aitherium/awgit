@@ -39,11 +39,13 @@ else
 fi
 
 if [ -z "$AWGIT_RUN" ]; then
-  case "$LEASE_MODE" in enforce|true|1|on) ;; *)
-    # Not opted in: without awgit we cannot tell whether leases are live here,
-    # and a repo that never asked for the gate must not be blocked by it.
-    echo "vcs: lease gate skipped -- no runnable awgit (repo has not opted in)" >&2
-    exit 0 ;;
+  case "${LEASE_MODE:-}:${VCS_LEASES_ENFORCE:-}" in
+    enforce:*|true:*|1:*|on:*|*:1|*:true|*:on|*:enforce) ;;
+    *)
+      # Not opted in: without awgit we cannot tell whether leases are live here,
+      # and a repo that never asked for the gate must not be blocked by it.
+      echo "vcs: lease gate skipped -- no runnable awgit (repo has not opted in)" >&2
+      exit 0 ;;
   esac
   # CANNOT JUDGE, and the gate is enforcing. Refuse rather than wave it
   # through: VCS_LEASES_ENFORCE=1 means the operator asked for the gate, and a

@@ -285,11 +285,17 @@ def test_a_rebased_head_uses_the_review_of_the_same_patch():
     assert not other.allowed, "a different patch is not the reviewed change"
 
 
+_REVIEW_TOOL = Path(__file__).resolve().parents[3] / "dev" / "tools" / "pr_local_review.py"
+
+
+@pytest.mark.skipif(
+    not _REVIEW_TOOL.is_file(),
+    reason=f"monorepo sibling tool absent in standalone checkout: {_REVIEW_TOOL}",
+)
 def test_the_patch_id_agrees_with_the_review_tool():
     """mergeguard and pr_local_review each carry patch_id; they must agree."""
     import importlib.util
-    tool = Path(__file__).resolve().parents[3] / "dev" / "tools" / "pr_local_review.py"
-    spec = importlib.util.spec_from_file_location("pr_local_review_patch_pin", tool)
+    spec = importlib.util.spec_from_file_location("pr_local_review_patch_pin", _REVIEW_TOOL)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)

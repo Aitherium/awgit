@@ -25,9 +25,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from awgit import plugins
 from awgit.data_root import vcs_data_root
 from awgit.oplog import FileLock
-from awgit import plugins
 
 logger = logging.getLogger(__name__)
 
@@ -206,10 +206,12 @@ class LeaseRegistry:
             return
         try:
             payload = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError(f"leases store root must be object, got {type(payload).__name__}")
             for d in payload.get("leases", []):
                 lz = Lease.from_dict(d)
                 self._leases[lz.lease_id] = lz
-        except (json.JSONDecodeError, KeyError, ValueError) as exc:
+        except (json.JSONDecodeError, KeyError, ValueError, TypeError, AttributeError) as exc:
             # Loud degrade, never silent: a corrupt store is empty + logged.
             logger.warning("[vcs.leases] reload failed (%s); treating as empty", exc)
 
@@ -295,6 +297,7 @@ class LeaseRegistry:
         """Refresh TTL for the actor's active leases; returns count refreshed."""
         with FileLock(self._data_root / "leases.lock"):
             self._reload()
+            expired = self._mark_expired()
             now = _iso()
             count = 0
             for lid in lease_ids:
@@ -303,7 +306,7 @@ class LeaseRegistry:
                     lz.expires_ts = _iso(lz.ttl_sec)
                     lz.heartbeat_ts = now
                     count += 1
-            if count:
+            if count or expired:
                 self._save()
             return count
 
